@@ -1,0 +1,38 @@
+
+services:
+  fineract-db:
+    image: mariadb:10.9
+    container_name: fineract-db
+    environment:
+      MARIADB_ROOT_PASSWORD: mysql
+      MARIADB_DATABASE: fineract_tenants
+      MARIADB_USER: fineract
+      MARIADB_PASSWORD: fineract
+    volumes:
+      - fineract_db_data:/var/lib/mysql
+    ports:
+      - "3307:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-pmysql"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  fineract:
+    image: apache/fineract:latest
+    container_name: fineract
+    depends_on:
+      fineract-db:
+        condition: service_healthy
+    ports:
+      - "8443:8443"
+    environment:
+      - FINERACT_DEFAULT_TENANTDB_HOSTNAME=fineract-db
+      - FINERACT_DEFAULT_TENANTDB_PORT=3306
+      - FINERACT_DEFAULT_TENANTDB_UID=root
+      - FINERACT_DEFAULT_TENANTDB_PWD=mysql
+      - FINERACT_DEFAULT_TENANTDB_CONN_PARAMS=
+      - FINERACT_DEFAULT_TENANTDB_TIMEZONE=UTC
+
+volumes:
+  fineract_db_data:
