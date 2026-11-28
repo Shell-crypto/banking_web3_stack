@@ -1,0 +1,4 @@
+# Démos Python (./stack.sh py)
+tigerbeetle==0.17.9   # client TigerBeetle
+temporalio>=1.7       # SDK Temporal (workflows)
+QuantLib>=1.40        # valorisation / courbes de taux

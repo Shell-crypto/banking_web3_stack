@@ -1,0 +1,171 @@
+# Briques open source complémentaires de la stack bancaire.
+# Pilotage : ./stack.sh up | down | status | test   (voir README.md)
+#
+# - Tous les ports sont publiés sur 127.0.0.1 uniquement (aucune de ces API n'est authentifiée).
+# - Images référencées en nom complet (docker.io/…) pour fonctionner aussi avec Podman.
+# - Configuration de développement : voir la section « Passer en production » du README.
+name: banking-addons
+
+services:
+  # ───────────────────────── Grand livre ─────────────────────────
+  # TigerBeetle : grand livre en partie double (protocole binaire, pas d'API HTTP).
+  # Le fichier de données est créé par `./stack.sh up` (service tigerbeetle-format).
+  tigerbeetle:
+    profiles: ["ledger", "all"]
+    image: ghcr.io/tigerbeetle/tigerbeetle:${TIGERBEETLE_VERSION:-0.17.9}
+    command:
+      - start
+      - --addresses=0.0.0.0:3000
+      - --cache-grid=${TIGERBEETLE_CACHE_GRID:-256MiB}
+      - --development
+      - /data/0_0.tigerbeetle
+    security_opt: ["seccomp=unconfined"] # io_uring est bloqué par le profil seccomp par défaut
+    ports: ["127.0.0.1:${TIGERBEETLE_PORT:-3000}:3000"]
+    volumes: ["./data/tigerbeetle:/data"]
+    restart: unless-stopped
+
+  tigerbeetle-format:
+    profiles: ["tools"]
+    image: ghcr.io/tigerbeetle/tigerbeetle:${TIGERBEETLE_VERSION:-0.17.9}
+    command:
+      - format
+      - --cluster=0
+      - --replica=0
+      - --replica-count=1
+      - --development
+      - /data/0_0.tigerbeetle
+    security_opt: ["seccomp=unconfined"]
+    volumes: ["./data/tigerbeetle:/data"]
+    restart: "no"
+
+  # ─────────────────── Orchestration de workflows ────────────────
+  # Temporal en mode « dev server » (SQLite persistant, UI incluse) : cycle de vie
+  # des crédits, des lettres de crédit, approbations maker-checker…
+  temporal:
+    profiles: ["workflow", "all"]
+    image: docker.io/temporalio/temporal:${TEMPORAL_VERSION:-1.10.1}
+    user: "0:0" # le volume nommé est créé en root ; évite les erreurs d'écriture SQLite
+    command:
+      - server
+      - start-dev
+      - --ip=0.0.0.0
+      - --port=7233
+      - --ui-ip=0.0.0.0
+      - --ui-port=8233
+      - --db-filename=/data/temporal.db
+      - --namespace=default
+      - --namespace=banking
+    ports:
+      - "127.0.0.1:${TEMPORAL_GRPC_PORT:-7233}:7233"
+      - "127.0.0.1:${TEMPORAL_UI_PORT:-8233}:8233"
+    volumes: ["temporal_data:/data"]
+    restart: unless-stopped
+
+  # ───────────────── Rails de paiement (Moov.io) ─────────────────
+  # ACH (virements/prélèvements US, fichiers NACHA) : validation, création, lecture.
+  moov-ach:
+    profiles: ["payments", "all"]
+    image: docker.io/moov/ach:${MOOV_ACH_VERSION:-v1.69.1}
+    ports:
+      - "127.0.0.1:${MOOV_ACH_PORT:-8182}:8080"
+      - "127.0.0.1:${MOOV_ACH_ADMIN_PORT:-9190}:9090"
+    restart: unless-stopped
+
+  # Fedwire (virements gros montants US) : validation et manipulation de messages.
+  moov-wire:
+    profiles: ["payments", "all"]
+    image: docker.io/moov/wire:${MOOV_WIRE_VERSION:-v0.15.7}
+    environment:
+      HTTP_BIND_ADDRESS: ":8088"
+      HTTP_ADMIN_BIND_ADDRESS: ":9098"
+    ports:
+      - "127.0.0.1:${MOOV_WIRE_PORT:-8183}:8088"
+      - "127.0.0.1:${MOOV_WIRE_ADMIN_PORT:-9198}:9098"
+    restart: unless-stopped
+
+  # ───────────────────── Conformité (LAB/sanctions) ─────────────────────
+  # Watchman : filtrage de sanctions. Gourmand (~3 Go de modèles libpostal en RAM),
+  # donc hors du démarrage par défaut : `./stack.sh up compliance`.
+  watchman:
+    profiles: ["compliance", "all"]
+    image: docker.io/moov/watchman:${WATCHMAN_VERSION:-v1.3.2}
+    environment:
+      INCLUDED_LISTS: ${WATCHMAN_LISTS:-us_ofac}
+    mem_limit: ${WATCHMAN_MEM_LIMIT:-5g} # si la RAM manque, seul ce conteneur est tué, pas la machine
+    ports:
+      - "127.0.0.1:${WATCHMAN_PORT:-8084}:8084"
+      - "127.0.0.1:${WATCHMAN_ADMIN_PORT:-9094}:9094"
+    restart: unless-stopped
+
+  # ───────────────────────── Messagerie ──────────────────────────
+  # Kafka (KRaft, un seul nœud) : bus d'événements entre le cœur bancaire et les satellites.
+  kafka:
+    profiles: ["messaging", "all"]
+    image: docker.io/apache/kafka:${KAFKA_VERSION:-4.4.0}
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_NUM_PARTITIONS: "3"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    ports: ["127.0.0.1:9092:9092"] # port fixe : il est annoncé aux clients (advertised listener)
+    volumes: ["kafka_data:/var/lib/kafka/data"]
+    restart: unless-stopped
+
+  # ─────────────────────── Registre distribué ────────────────────
+  # Hyperledger Besu en réseau privé QBFT à un validateur (consensus permissionné,
+  # le modèle d'un consortium bancaire). Les versions récentes de Besu n'ont plus de
+  # réseau « dev » : genèse et clé du validateur sont générées par `./stack.sh up dlt`.
+  besu:
+    profiles: ["dlt", "all"]
+    image: docker.io/hyperledger/besu:${BESU_VERSION:-26.11.3}
+    command:
+      - --genesis-file=/data/genesis.json
+      - --node-private-key-file=/data/node.key
+      - --data-path=/var/lib/besu
+      - --min-gas-price=0
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-api=ETH,NET,WEB3,TXPOOL,QBFT,DEBUG,TRACE
+      - --rpc-http-cors-origins=all
+      - --rpc-ws-enabled
+      - --rpc-ws-host=0.0.0.0
+      - --host-allowlist=*
+    environment:
+      JAVA_OPTS: "-Xms256m -Xmx768m"
+    ports:
+      - "127.0.0.1:${BESU_RPC_PORT:-8546}:8545"
+      - "127.0.0.1:${BESU_WS_PORT:-8547}:8546"
+    volumes:
+      - "./data/besu:/data:ro"
+      - "besu_data:/var/lib/besu"
+    restart: unless-stopped
+
+  besu-init:
+    profiles: ["tools"]
+    image: docker.io/hyperledger/besu:${BESU_VERSION:-26.11.3}
+    command:
+      - operator
+      - generate-blockchain-config
+      - --config-file=/config/config.json
+      - --to=/data/network
+      - --private-key-file-name=key
+      - --public-key-file-name=key.pub
+    volumes:
+      - "./besu:/config:ro"
+      - "./data/besu:/data"
+    restart: "no"
+
+volumes:
+  temporal_data:
+  kafka_data:
+  besu_data:

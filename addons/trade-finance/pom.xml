@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>local.banking</groupId>
+  <artifactId>trade-finance-mt700</artifactId>
+  <version>0.1.0</version>
+  <name>Trade finance : génération de MT700 avec Prowide Core</name>
+
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <prowide.version>SRU2025-10.3.20</prowide.version>
+  </properties>
+
+  <dependencies>
+    <!-- Prowide Core : modèle et parseur de messages SWIFT MT (Apache 2.0) -->
+    <dependency>
+      <groupId>com.prowidesoftware</groupId>
+      <artifactId>pw-swift-core</artifactId>
+      <version>${prowide.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-nop</artifactId>
+      <version>2.0.16</version>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.5.0</version>
+        <configuration>
+          <mainClass>local.banking.tradefinance.Mt700Demo</mainClass>
+        </configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>
