@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Cycle de vie d'une lettre de crédit orchestré par Temporal, avec TigerBeetle comme grand livre.
+"""Version légère (sans Fineract) : cycle de vie d'une lettre de crédit, Temporal + TigerBeetle.
+La version complète, branchée sur Fineract, est lc_demo.py.
 
     émission ──> blocage de provision (transfert « pending »)
              ──> attente du signal « documents présentés »
@@ -8,7 +9,7 @@
 
 Le workflow survit à un redémarrage du worker : l'attente des documents est durable.
 Usage : python lc_workflow_demo.py [conforme|non-conforme]
-Variables : TIGERBEETLE_ADDRESS (127.0.0.1:3000), TEMPORAL_ADDRESS (127.0.0.1:7233).
+Variables : TIGERBEETLE_ADDRESS (127.0.0.1:3300), TEMPORAL_ADDRESS (127.0.0.1:7233).
 """
 import asyncio
 import os
@@ -24,7 +25,7 @@ from temporalio.worker import Worker
 with workflow.unsafe.imports_passed_through():
     import tigerbeetle as tb
 
-TB_ADDRESS = os.environ.get("TIGERBEETLE_ADDRESS", "127.0.0.1:3000")
+TB_ADDRESS = os.environ.get("TIGERBEETLE_ADDRESS", "127.0.0.1:3300")
 TEMPORAL_ADDRESS = os.environ.get("TEMPORAL_ADDRESS", "127.0.0.1:7233")
 NAMESPACE = "banking"
 TASK_QUEUE = "lc-demo"
@@ -94,7 +95,7 @@ def release_funds(lc: dict, hold_id: str) -> None:
 
 # ── Workflow (déterministe : aucune E/S directe) ────────────────────────────────────────────
 @workflow.defn
-class LetterOfCredit:
+class LetterOfCreditLite:
     def __init__(self) -> None:
         self._compliant: bool | None = None
 
@@ -144,11 +145,11 @@ def _balance(account_id: str) -> tuple[int, int, int]:
 async def main(compliant: bool) -> None:
     lc = _setup_accounts()
     client = await Client.connect(TEMPORAL_ADDRESS, namespace=NAMESPACE)
-    async with Worker(client, task_queue=TASK_QUEUE, workflows=[LetterOfCredit],
+    async with Worker(client, task_queue=TASK_QUEUE, workflows=[LetterOfCreditLite],
                       activities=[reserve_funds, settle, release_funds],
                       activity_executor=ThreadPoolExecutor(4)):
         handle = await client.start_workflow(
-            LetterOfCredit.run, lc, id=f"lc-{uuid.uuid4().hex[:8]}", task_queue=TASK_QUEUE)
+            LetterOfCreditLite.run, lc, id=f"lc-{uuid.uuid4().hex[:8]}", task_queue=TASK_QUEUE)
         print(f"workflow démarré : {handle.id} (UI : http://127.0.0.1:8233/namespaces/{NAMESPACE}/workflows/{handle.id})")
 
         await asyncio.sleep(2)  # laisse le blocage se faire, puis présente les documents
@@ -156,7 +157,7 @@ async def main(compliant: bool) -> None:
         print(f"après émission  : bloqué={pending / 100:.2f} EUR, disponible={(credits - debits - pending) / 100:.2f} EUR")
         assert pending == lc["amount"], "le blocage de provision devrait être actif"
 
-        await handle.signal(LetterOfCredit.documents_presented, compliant)
+        await handle.signal(LetterOfCreditLite.documents_presented, compliant)
         result = await handle.result()
 
     credits, debits, pending = _balance(lc["importer"])

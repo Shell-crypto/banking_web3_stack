@@ -25,15 +25,15 @@ retry() {
 echo "TigerBeetle"
 if running tigerbeetle; then
   if [ -x .venv/bin/python ]; then
-    if out=$(TIGERBEETLE_ADDRESS="127.0.0.1:${TIGERBEETLE_PORT:-3000}" .venv/bin/python scripts/tigerbeetle_demo.py 2>&1); then
+    if out=$(TIGERBEETLE_ADDRESS="127.0.0.1:${TIGERBEETLE_PORT:-3300}" .venv/bin/python scripts/tigerbeetle_demo.py 2>&1); then
       ok "démo lettre de crédit (fonds bloqués, rejet du dépassement, libération)"
     else
       ko "démo TigerBeetle"; echo "$out" | sed 's/^/        /'
     fi
-  elif retry 20 bash -c "exec 3<>/dev/tcp/127.0.0.1/${TIGERBEETLE_PORT:-3000}"; then
-    ok "port ${TIGERBEETLE_PORT:-3000} ouvert (./stack.sh py pour la démo complète)"
+  elif retry 20 bash -c "exec 3<>/dev/tcp/127.0.0.1/${TIGERBEETLE_PORT:-3300}"; then
+    ok "port ${TIGERBEETLE_PORT:-3300} ouvert (./stack.sh py pour la démo complète)"
   else
-    ko "port ${TIGERBEETLE_PORT:-3000} fermé"
+    ko "port ${TIGERBEETLE_PORT:-3300} fermé"
   fi
 else skip tigerbeetle; fi
 
@@ -53,6 +53,22 @@ if running temporal; then
     fi
   else ko "API Temporal / namespace banking"; fi
 else skip temporal; fi
+
+echo "Fineract et moteur de lettres de crédit"
+if running fineract; then
+  if retry 300 bash -c "curl -sf http://127.0.0.1:${FINERACT_PORT:-8480}/fineract-provider/actuator/health | jq -e '.status == \"UP\"'"; then
+    ok "Fineract répond (UP)"
+    if [ -x .venv/bin/python ] && [ -f trade-finance/target/mt700-cli.jar ] && running tigerbeetle && running temporal; then
+      if out=$(.venv/bin/python scripts/lc_demo.py tout 2>&1); then
+        ok "LC sur Fineract : conforme, refusée, fonds insuffisants, échec d'émission avec compensation"
+      else
+        ko "moteur de lettres de crédit"; echo "$out" | tail -12 | sed 's/^/        /'
+      fi
+    else
+      echo "  SKIP  moteur LC (il faut ./stack.sh py, ./stack.sh mt700, TigerBeetle et Temporal démarrés)"
+    fi
+  else ko "Fineract ne répond pas après 5 minutes"; fi
+else skip fineract; fi
 
 echo "Moov ACH"
 if running moov-ach; then

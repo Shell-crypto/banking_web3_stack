@@ -17,6 +17,9 @@ cd addons
 ./stack.sh pull compliance    # télécharge Watchman (1,5 Gio) ; puis :
 ./stack.sh up compliance      # + Watchman (≈ 3 Gio de RAM)
 ./stack.sh py          # crée .venv (client TigerBeetle, SDK Temporal, QuantLib)
+./stack.sh mt700       # compile le générateur SWIFT MT700 (Java 21 + Maven)
+./stack.sh up corebanking     # + Fineract et sa base PostgreSQL (≈ 1,5 Gio ; 3 à 5 min au premier démarrage)
+./stack.sh lc          # moteur de lettres de crédit sur Fineract + TigerBeetle + Temporal
 ./stack.sh test        # tests de fumée sur tous les services démarrés
 ./stack.sh down        # arrête tout, conserve les données
 ./stack.sh reset --yes # supprime aussi volumes et données
@@ -33,7 +36,7 @@ Tous les ports sont publiés sur `127.0.0.1` uniquement.
 
 | Brique | Rôle | Licence | Accès local | Profil |
 |---|---|---|---|---|
-| [TigerBeetle](https://tigerbeetle.com) 0.17.9 | Grand livre en partie double, transferts en deux phases | Apache-2.0 | `127.0.0.1:3000` (protocole binaire, clients Python/Java/Go/Node/.NET/Rust) | `ledger` |
+| [TigerBeetle](https://tigerbeetle.com) 0.17.9 | Grand livre en partie double, transferts en deux phases | Apache-2.0 | `127.0.0.1:3300` (protocole binaire, clients Python/Java/Go/Node/.NET/Rust) | `ledger` |
 | [Temporal](https://temporal.io) 1.10.1 | Workflows durables (cycle de vie des crédits, des LC, maker-checker) | MIT | UI <http://127.0.0.1:8233>, gRPC `127.0.0.1:7233`, namespaces `default` et `banking` | `workflow` |
 | [Moov ACH](https://github.com/moov-io/ach) v1.69.1 | Fichiers NACHA (virements/prélèvements US) : création, validation | Apache-2.0 | <http://127.0.0.1:8182/files> | `payments` |
 | [Moov Wire](https://github.com/moov-io/wire) v0.15.7 | Messages Fedwire : création, validation | Apache-2.0 | <http://127.0.0.1:8183/files> | `payments` |
@@ -41,6 +44,7 @@ Tous les ports sont publiés sur `127.0.0.1` uniquement.
 | [Apache Kafka](https://kafka.apache.org) 4.4.0 | Bus d'événements (KRaft, un nœud) | Apache-2.0 | `127.0.0.1:9092` | `messaging` |
 | [Hyperledger Besu](https://besu.hyperledger.org) 26.11.3 | Nœud Ethereum d'entreprise, réseau privé QBFT (1 validateur, chainId 1337, bloc toutes les 2 s) | Apache-2.0 | RPC <http://127.0.0.1:8546>, WS `ws://127.0.0.1:8547` | `dlt` |
 | [Prowide Core](https://github.com/prowide/prowide-core) SRU2025-10.3.20 | Génération et lecture de messages SWIFT MT (MT700, MT760…) | Apache-2.0 | bibliothèque Java, démo dans `trade-finance/` | — |
+| [Apache Fineract](https://fineract.apache.org) 1.12.1 | Cœur bancaire : clients, comptes d'épargne, blocage de fonds, retraits et dépôts. PostgreSQL 17 en base | Apache-2.0 | <http://127.0.0.1:8480/fineract-provider> (utilisateur de démonstration `mifos`) | `corebanking` |
 | [QuantLib](https://www.quantlib.org) 1.44 | Courbes de taux, valorisation d'obligations et de dérivés | BSD-3-Clause | bibliothèque Python (`./stack.sh py`) | — |
 
 ## Essayer chaque brique
@@ -52,7 +56,7 @@ rejet d'un dépassement, libération puis paiement) :
 ./stack.sh py && .venv/bin/python scripts/tigerbeetle_demo.py
 ```
 
-**Cycle de vie complet d'une LC** : Temporal orchestre, TigerBeetle bloque puis règle (ou libère) les fonds.
+**Version légère d'une LC, sans Fineract** : Temporal orchestre, TigerBeetle bloque puis règle (ou libère) les fonds.
 Les exécutions sont visibles dans l'UI Temporal (namespace `banking`) :
 
 ```bash
@@ -106,6 +110,80 @@ donc à réserver aux essais locaux. Besu 26.x a supprimé le réseau `dev` ; la
 du validateur sont générées au premier `./stack.sh up dlt` dans `data/besu/` (configuration
 dans `besu/config.json`).
 
+## Moteur de lettres de crédit branché sur Fineract
+
+Une lettre de crédit documentaire (LC) engage la banque à payer l'exportateur si les documents
+sont conformes. Le moteur en gère le cycle de vie complet :
+
+```
+Fineract (comptes clients)        TigerBeetle (engagements)         Temporal (orchestration)
+        │                                 │                                 │
+ 1. solde suffisant ? ◄──────────────────────────────────────────── VALIDATING
+ 2. blocage de la provision ◄─────────────────────────────────────── HOLDING_FUNDS
+        │            engagement « pending » ◄─────────────────────── COMMITTING_LEDGER
+        │                                 │      message MT700 (Prowide) ◄─ ISSUING_MT700
+        │                                 │                                 │
+        │                                 │            attente de l'examen des documents
+        │                                 │                                 │
+ conformes :  libère, débite l'importateur, crédite l'exportateur ◄─── SETTLING → SETTLED
+        │            engagement confirmé, séquestre soldé                   │
+ refusés   :  libère le blocage ◄─────────────────────────────────── RELEASING → REFUSED
+        │            engagement annulé                                      │
+        └──────────── rapprochement des deux livres ◄──────────────────────┘
+```
+
+**Statut de validation.** Les quatre scénarios et le test de rejeu passent avec Temporal, TigerBeetle
+et le générateur MT700 réels, contre un *faux* Fineract. Le client REST a été écrit d'après le code source
+de Fineract : tant que `./stack.sh test` n'a pas passé contre le vrai Fineract, des écarts de format
+(noms de champs, paramètres du blocage) restent possibles.
+
+**Qui fait quoi.** Fineract reste le livre de référence des soldes clients : il contrôle le
+disponible et porte le blocage. TigerBeetle tient le sous-grand livre des engagements de la
+banque (compte donneur d'ordre → séquestre → bénéficiaire) avec des transferts en deux phases.
+À la fin, l'activité `reconcile` vérifie que les deux livres contiennent le même mouvement.
+
+**Lancer** (après `./stack.sh up ledger workflow corebanking`, `py` et `mt700`) :
+
+```bash
+./stack.sh bootstrap      # produit, clients, comptes d'essai dans Fineract (rejouable)
+./stack.sh lc             # les quatre scénarios ; ou : ./stack.sh lc conforme
+```
+
+| Scénario | Résultat attendu |
+|---|---|
+| `conforme` | `SETTLED` : l'importateur est débité de 5 000 EUR, l'exportateur crédité |
+| `non-conforme` | `REFUSED` : blocage levé, aucun mouvement |
+| `fonds-insuffisants` | `REJECTED` : rien n'est bloqué |
+| `echec-emission` | `FAILED` : MT700 invalide (accent), les compensations lèvent blocage et engagement |
+
+Le déroulement est visible dans l'UI Temporal (<http://127.0.0.1:8233>, namespace `banking`),
+le blocage dans Fineract, les engagements dans TigerBeetle.
+
+**Choix de conception**
+- **Saga avec compensation.** Avant l'émission, un échec déclenche le déblocage Fineract et
+  l'annulation TigerBeetle. Après la décision « documents conformes », le règlement est
+  irrévocable : ses étapes sont rejouées sans limite jusqu'à réussite.
+- **Rejeu sans double effet.** Les identifiants externes Fineract (`<réf>-HOLD`, `-DEBIT`,
+  `-CREDIT`) et les identifiants TigerBeetle dérivés de la référence rendent chaque activité
+  rejouable ; `scripts/tests/test_lc_idempotence.py` le vérifie.
+- **Retrait + dépôt plutôt que « transfert de compte ».** L'API de transfert de Fineract n'accepte
+  pas d'identifiant externe, donc pas de rejeu sûr. Le retrait et le dépôt en acceptent un.
+- **Message SWIFT contrôlé.** `trade-finance/` produit un jar (`mt700-cli.jar`) qui refuse les
+  accents, les lignes trop longues et les montants à plus de 2 décimales, puis relit le
+  message produit pour vérifier l'aller-retour.
+
+**Limites**
+- Entre la libération du blocage et le retrait, une autre opération pourrait consommer les
+  fonds. Pour fermer cette fenêtre : séquestre réel dans un compte Fineract dédié plutôt qu'un blocage.
+- Pas d'écritures comptables Fineract (règle comptable « aucune » sur le produit) ni de frais ni de commission.
+- Le MT700 n'est pas transmis au réseau SWIFT, et aucun examen documentaire n'est automatisé :
+  le signal « documents conformes ou non » est donné à la main.
+- Comptes et mot de passe de démonstration (`mifos` / `password`) : à changer hors poste local.
+- Les identifiants TigerBeetle dérivent des numéros de compte Fineract : repartir d'un TigerBeetle
+  vierge (`./stack.sh reset --yes`) si on remplace la base Fineract.
+- `scripts/tests/fake_fineract.py` est un **faux** Fineract en mémoire pour déboguer la logique ;
+  il ne remplace pas la validation contre le vrai (`./stack.sh test`).
+
 ## Ce qui n'est volontairement pas installé
 
 | Brique | Raison |
@@ -136,25 +214,30 @@ dans `besu/config.json`).
 
 ## Et ensuite
 
-1. Brancher Fineract sur TigerBeetle : écrire un service qui reflète les écritures comptables
-   de Fineract dans le grand livre et les rapproche.
-2. Modéliser le cycle de vie d'une LC en workflow Temporal (émission → amendement →
-   présentation → paiement) et lui faire appeler le démo MT700 et TigerBeetle.
-3. Publier les événements de paiement sur Kafka et filtrer chaque virement avec Watchman.
+1. Examen documentaire automatisé (Docling + LLM) qui envoie lui-même le signal de conformité.
+2. Séquestre réel dans Fineract et écritures comptables (règle comptable « cash » sur le produit).
+3. Publier les événements de la LC sur Kafka et filtrer chaque partie avec Watchman.
 
 ## Fichiers
 
 ```
 addons/
 ├── compose.yml            services et profils
-├── stack.sh               up / down / status / logs / test / py / reset
+├── stack.sh               up / down / status / logs / test / py / mt700 / bootstrap / lc / reset
 ├── besu/config.json       paramètres de la genèse QBFT
 ├── .env.example           versions et ports
 ├── requirements.txt       bibliothèques Python des démos
 ├── scripts/
 │   ├── smoke-test.sh      tests de fumée
 │   ├── tigerbeetle_demo.py
-│   ├── lc_workflow_demo.py  Temporal + TigerBeetle : cycle de vie d'une LC
+│   ├── lc_workflow_demo.py  version légère (Temporal + TigerBeetle, sans Fineract)
+│   ├── lc_demo.py           moteur LC complet : quatre scénarios vérifiés
+│   ├── lc_workflow.py       workflow Temporal (saga)
+│   ├── lc_activities.py     activités : Fineract, TigerBeetle, MT700, rapprochement
+│   ├── fineract_client.py   client REST Fineract (bibliothèque standard)
+│   ├── fineract_bootstrap.py  produit, clients et comptes d'essai
+│   ├── tests/               test de rejeu ; faux Fineract pour déboguer
 │   └── testdata/          exemples ACH et Fedwire (dépôts moov-io, Apache-2.0)
-└── trade-finance/         démo Maven : message SWIFT MT700 avec Prowide Core
+├── fineract/initdb/       création des bases PostgreSQL de Fineract
+└── trade-finance/         Maven : générateur MT700 (jar mt700-cli.jar) avec Prowide Core
 ```

@@ -20,7 +20,7 @@ services:
       - --development
       - /data/0_0.tigerbeetle
     security_opt: ["seccomp=unconfined"] # io_uring est bloqué par le profil seccomp par défaut
-    ports: ["127.0.0.1:${TIGERBEETLE_PORT:-3000}:3000"]
+    ports: ["127.0.0.1:${TIGERBEETLE_PORT:-3300}:3000"]
     volumes: ["./data/tigerbeetle:/data"]
     restart: unless-stopped
 
@@ -165,7 +165,72 @@ services:
       - "./data/besu:/data"
     restart: "no"
 
+  # ───────────────────── Cœur bancaire (Fineract) ─────────────────────
+  # Apache Fineract + PostgreSQL : comptes clients, soldes, blocages de fonds, transferts.
+  # Le moteur de lettres de crédit (scripts/lc_workflow_demo.py) s'appuie dessus.
+  # Le premier démarrage exécute les migrations Liquibase : compter 3 à 5 minutes.
+  fineract-db:
+    profiles: ["corebanking", "all"]
+    image: docker.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${FINERACT_DB_PASSWORD:-fineract-dev}
+    volumes:
+      - fineract_db_data:/var/lib/postgresql/data
+      - ./fineract/initdb/01-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-U", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  fineract:
+    profiles: ["corebanking", "all"]
+    image: docker.io/apache/fineract:${FINERACT_VERSION:-1.12.1}
+    depends_on:
+      fineract-db:
+        condition: service_healthy
+    environment:
+      FINERACT_NODE_ID: "1"
+      FINERACT_SERVER_PORT: "8080"
+      FINERACT_SERVER_SSL_ENABLED: "false"
+      FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME: org.postgresql.Driver
+      FINERACT_HIKARI_JDBC_URL: jdbc:postgresql://fineract-db:5432/fineract_tenants
+      FINERACT_HIKARI_USERNAME: postgres
+      FINERACT_HIKARI_PASSWORD: ${FINERACT_DB_PASSWORD:-fineract-dev}
+      FINERACT_HIKARI_MINIMUM_IDLE: "3"
+      FINERACT_HIKARI_MAXIMUM_POOL_SIZE: "10"
+      FINERACT_HIKARI_IDLE_TIMEOUT: "60000"
+      FINERACT_HIKARI_CONNECTION_TIMEOUT: "20000"
+      FINERACT_HIKARI_TEST_QUERY: "SELECT 1"
+      FINERACT_HIKARI_AUTO_COMMIT: "true"
+      FINERACT_DEFAULT_TENANTDB_HOSTNAME: fineract-db
+      FINERACT_DEFAULT_TENANTDB_PORT: "5432"
+      FINERACT_DEFAULT_TENANTDB_UID: postgres
+      FINERACT_DEFAULT_TENANTDB_PWD: ${FINERACT_DB_PASSWORD:-fineract-dev}
+      FINERACT_DEFAULT_TENANTDB_NAME: fineract_default
+      FINERACT_DEFAULT_TENANTDB_IDENTIFIER: default
+      FINERACT_DEFAULT_TENANTDB_DESCRIPTION: Tenant par defaut
+      FINERACT_DEFAULT_TENANTDB_TIMEZONE: Europe/Paris
+      FINERACT_DEFAULT_TENANTDB_CONN_PARAMS: ""
+      FINERACT_DEFAULT_MASTER_PASSWORD: ${FINERACT_MASTER_PASSWORD:-fineract}
+      FINERACT_MANAGEMENT_ENDPOINT_WEB_EXPOSURE_INCLUDE: health,info
+      FINERACT_REMOTE_JOB_MESSAGE_HANDLER_SPRING_EVENTS_ENABLED: "true"
+      FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER: /tmp
+      JAVA_TOOL_OPTIONS: >-
+        -Xmx1g -XX:MinRAMPercentage=25 -XX:MaxRAMPercentage=80 -XX:TieredStopAtLevel=1
+        --add-exports=java.naming/com.sun.jndi.ldap=ALL-UNNAMED
+        --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
+        --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.security=ALL-UNNAMED
+        --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.management/javax.management=ALL-UNNAMED
+        --add-opens=java.naming/javax.naming=ALL-UNNAMED
+    tmpfs: ["/tmp:rw,nosuid,size=256m"]
+    ports: ["127.0.0.1:${FINERACT_PORT:-8480}:8080"]
+    restart: unless-stopped
+
 volumes:
   temporal_data:
   kafka_data:
   besu_data:
+  fineract_db_data:

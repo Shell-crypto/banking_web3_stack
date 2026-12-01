@@ -7,14 +7,14 @@ Scénario (EUR, montants en centimes, ledger 1) :
   3. une seconde LC de 6 000,00 EUR est refusée : le solde disponible n'y suffit pas ;
   4. documents conformes : le blocage est *confirmé* (post_pending), puis le séquestre paie l'exportateur.
 
-Usage : TIGERBEETLE_ADDRESS=127.0.0.1:3000 python tigerbeetle_demo.py
+Usage : TIGERBEETLE_ADDRESS=127.0.0.1:3300 python tigerbeetle_demo.py
 """
 import os
 import sys
 
 import tigerbeetle as tb
 
-ADDRESS = os.environ.get("TIGERBEETLE_ADDRESS", "127.0.0.1:3000")
+ADDRESS = os.environ.get("TIGERBEETLE_ADDRESS", "127.0.0.1:3300")
 LEDGER_EUR = 1
 CODE_ACCOUNT = 100
 CODE_LC_HOLD = 200
