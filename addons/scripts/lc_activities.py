@@ -4,8 +4,8 @@
   TigerBeetle  sous-grand livre des engagements (transfert « pending » → confirmé ou annulé)
   Prowide      génération du message SWIFT MT700 (jar trade-finance/target/mt700-cli.jar)
 
-Chaque activité est rejouable : identifiants externes Fineract et identifiants TigerBeetle sont
-dérivés de la référence de la LC, donc un nouvel essai après coupure ne double rien.
+Chaque activité est rejouable : numéros de reçu et motif de blocage côté Fineract, identifiants côté
+TigerBeetle, tous dérivés de la référence de la LC, donc un nouvel essai après coupure ne double rien.
 Les refus métier lèvent une ApplicationError non rejouable ; les pannes techniques, une erreur rejouable.
 """
 from __future__ import annotations
@@ -144,8 +144,7 @@ def validate_lc(req: dict) -> dict:
 @_guard_fineract
 def fineract_hold(req: dict) -> int:
     """Bloque le montant sur le compte du donneur d'ordre. Renvoie l'id de la transaction de blocage."""
-    return _fineract().hold(req["applicant_account"], req["amount"], f"{req['reference']}-HOLD",
-                            f"Provision LC {req['reference']}")
+    return _fineract().hold(req["applicant_account"], req["amount"], f"Provision LC {req['reference']}")
 
 
 @activity.defn
@@ -251,8 +250,8 @@ def reconcile(req: dict, settled: bool) -> dict:
     expected = Decimal(req["amount"])
     problems = []
 
-    debit = fc.transaction_by_external_id(req["applicant_account"], f"{ref}-DEBIT")
-    credit = fc.transaction_by_external_id(req["beneficiary_account"], f"{ref}-CREDIT")
+    debit = fc.find_by_receipt(req["applicant_account"], f"{ref}-DEBIT")
+    credit = fc.find_by_receipt(req["beneficiary_account"], f"{ref}-CREDIT")
     with _tb_client() as c:
         transfers = {t.id: t for t in c.lookup_transfers([ids["post"], ids["payout"], ids["void"]])}
     if settled:

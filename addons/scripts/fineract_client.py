@@ -1,13 +1,14 @@
 """Client REST minimal pour Apache Fineract (bibliothèque standard uniquement).
 
 Couvre ce dont le moteur de lettres de crédit a besoin : comptes d'épargne, blocage et libération
-de fonds, retraits et dépôts idempotents (par identifiant externe).
+de fonds, retraits et dépôts idempotents (par numéro de reçu).
 
 Configuration par variables d'environnement :
   FINERACT_URL       http://127.0.0.1:8480/fineract-provider/api/v1
   FINERACT_TENANT    default
   FINERACT_USER      mifos           (compte de démonstration livré avec Fineract)
   FINERACT_PASSWORD  password        (idem ; à changer avant tout usage hors développement)
+  FINERACT_PAYMENT_TYPE_ID  1        (« Money Transfer », type de paiement exigé sur les dépôts et retraits)
 """
 from __future__ import annotations
 
@@ -59,6 +60,7 @@ class Fineract:
         password = password or os.environ.get("FINERACT_PASSWORD", "password")
         self._auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
         self.timeout = timeout
+        self.payment_type_id = int(os.environ.get("FINERACT_PAYMENT_TYPE_ID", "1"))  # 1 = « Money Transfer »
 
     # ── HTTP ────────────────────────────────────────────────────────────────────────────────
     def request(self, method: str, path: str, body: dict | None = None, params: dict | None = None) -> Any:
@@ -126,13 +128,15 @@ class Fineract:
         return None
 
     def create_savings_product(self, name: str, short_name: str, currency: str) -> int:
-        return self.post("/savingsproducts", self._dated({
+        # Un produit n'a pas de date : `locale` seul (« dateFormat » est refusé par Fineract).
+        return self.post("/savingsproducts", {
+            "locale": LOCALE,
             "name": name, "shortName": short_name, "description": "Compte courant (moteur de lettres de credit)",
             "currencyCode": currency, "digitsAfterDecimal": 2, "inMultiplesOf": 0,
             "nominalAnnualInterestRate": 0, "interestCompoundingPeriodType": 1,
             "interestPostingPeriodType": 4, "interestCalculationType": 1,
             "interestCalculationDaysInYearType": 365, "accountingRule": 1,
-        }))["resourceId"]
+        })["resourceId"]
 
     def find_client_by_external_id(self, external_id: str) -> int | None:
         try:
@@ -169,54 +173,73 @@ class Fineract:
         return self.get(f"/savingsaccounts/{savings_id}")
 
     def balances(self, savings_id: int) -> dict[str, Decimal]:
-        """Solde comptable, fonds bloqués et solde disponible (après blocages)."""
-        a = self.account(savings_id)
-        s = a.get("summary", {})
+        """Solde comptable, fonds bloqués et solde disponible.
+
+        Fineract 1.12 n'expose pas le montant bloqué dans le résumé : il se déduit de l'écart entre
+        le solde comptable et le solde disponible (compte sans découvert autorisé).
+        """
+        s = self.account(savings_id).get("summary", {})
         balance = Decimal(str(s.get("accountBalance", 0)))
-        on_hold = Decimal(str(s.get("totalSavingsAmountOnHold", a.get("onHoldFunds", 0)) or 0))
-        available = Decimal(str(s["availableBalance"])) if s.get("availableBalance") is not None else balance - on_hold
-        return {"balance": balance, "on_hold": on_hold, "available": available}
+        available = Decimal(str(s.get("availableBalance", balance)))
+        return {"balance": balance, "on_hold": max(balance - available, Decimal(0)), "available": available}
 
     # ── Mouvements ──────────────────────────────────────────────────────────────────────────
-    def transaction_by_external_id(self, savings_id: int, external_id: str) -> dict | None:
-        try:
-            return self.get(f"/savingsaccounts/{savings_id}/transactions/external-id/{urllib.parse.quote(external_id)}")
-        except FineractError as e:
-            if e.not_found:
-                return None
-            raise
+    # Fineract 1.12 refuse « externalId » sur les dépôts, retraits et blocages, et exige un type de paiement.
+    # La clé de rejeu d'un dépôt ou d'un retrait est donc le numéro de reçu (« receiptNumber », 50 caractères
+    # au plus) ; celle d'un blocage est son motif (« reasonForBlock »), lisible tant que le blocage est actif.
+    def transactions(self, savings_id: int) -> list[dict]:
+        return self.get(f"/savingsaccounts/{savings_id}", associations="transactions").get("transactions", [])
 
-    def deposit(self, savings_id: int, amount: Decimal | str, external_id: str) -> int:
-        """Dépôt idempotent : rejouer le même identifiant externe ne crédite pas deux fois."""
-        done = self.transaction_by_external_id(savings_id, external_id)
+    def find_by_receipt(self, savings_id: int, receipt: str) -> dict | None:
+        for t in self.transactions(savings_id):
+            if (t.get("paymentDetailData") or {}).get("receiptNumber") == receipt and not t.get("reversed"):
+                return t
+        return None
+
+    def find_active_hold(self, savings_id: int, reason: str) -> dict | None:
+        for t in self.transactions(savings_id):
+            if (t.get("transactionType", {}).get("value") == "Amount on hold" and t.get("reasonForBlock") == reason
+                    and not t.get("releaseTransactionId") and not t.get("reversed")):
+                return t
+        return None
+
+    def _movement(self, command: str, savings_id: int, amount: Decimal | str, receipt: str) -> int:
+        assert len(receipt) <= 50, "numéro de reçu limité à 50 caractères"
+        done = self.find_by_receipt(savings_id, receipt)
         if done:
             return done["id"]
         return self.post(f"/savingsaccounts/{savings_id}/transactions", self._dated({
-            "transactionDate": today(), "transactionAmount": str(amount), "externalId": external_id,
-        }), command="deposit")["resourceId"]
+            "transactionDate": today(), "transactionAmount": str(amount),
+            "paymentTypeId": self.payment_type_id, "receiptNumber": receipt,
+        }), command=command)["resourceId"]
 
-    def withdraw(self, savings_id: int, amount: Decimal | str, external_id: str) -> int:
-        done = self.transaction_by_external_id(savings_id, external_id)
+    def deposit(self, savings_id: int, amount: Decimal | str, receipt: str) -> int:
+        """Dépôt idempotent : rejouer le même numéro de reçu ne crédite pas deux fois."""
+        return self._movement("deposit", savings_id, amount, receipt)
+
+    def withdraw(self, savings_id: int, amount: Decimal | str, receipt: str) -> int:
+        """Retrait idempotent, même principe."""
+        return self._movement("withdrawal", savings_id, amount, receipt)
+
+    def hold(self, savings_id: int, amount: Decimal | str, reason: str) -> int:
+        """Bloque des fonds (provision). Rejouer le même motif renvoie le blocage actif au lieu d'en créer un second."""
+        reason = reason[:100]
+        done = self.find_active_hold(savings_id, reason)
         if done:
             return done["id"]
         return self.post(f"/savingsaccounts/{savings_id}/transactions", self._dated({
-            "transactionDate": today(), "transactionAmount": str(amount), "externalId": external_id,
-        }), command="withdrawal")["resourceId"]
-
-    def hold(self, savings_id: int, amount: Decimal | str, external_id: str, reason: str) -> int:
-        """Bloque des fonds (provision) et renvoie l'identifiant de la transaction de blocage."""
-        done = self.transaction_by_external_id(savings_id, external_id)
-        if done:
-            return done["id"]
-        return self.post(f"/savingsaccounts/{savings_id}/transactions", self._dated({
-            "transactionDate": today(), "transactionAmount": str(amount), "externalId": external_id,
-            "reasonForBlock": reason[:100], "lienAllowed": False,
+            "transactionDate": today(), "transactionAmount": str(amount),
+            "reasonForBlock": reason, "lienAllowed": False,
         }), command="holdAmount")["resourceId"]
 
     def release(self, savings_id: int, hold_transaction_id: int) -> None:
-        """Libère un blocage. Sans effet s'il l'est déjà."""
+        """Libère un blocage ; sans effet s'il l'est déjà."""
         tx = self.get(f"/savingsaccounts/{savings_id}/transactions/{hold_transaction_id}")
-        if tx.get("reversed") or tx.get("releaseIdOfHoldAmountTransaction"):
+        if tx.get("releaseTransactionId"):
             return
-        self.post(f"/savingsaccounts/{savings_id}/transactions/{hold_transaction_id}",
-                  self._dated({"transactionDate": today()}), command="releaseAmount")
+        try:
+            self.post(f"/savingsaccounts/{savings_id}/transactions/{hold_transaction_id}",
+                      self._dated({"transactionDate": today()}), command="releaseAmount")
+        except FineractError as e:
+            if not any("is.not.on.hold" in c for c in e.codes):
+                raise
