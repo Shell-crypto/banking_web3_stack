@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ledger-api-bricolage
+spec:
+  containers:
+    - name: api
+      image: registry.avangard.test/phoenix/ledger-api:latest
+      securityContext:
+        privileged: true

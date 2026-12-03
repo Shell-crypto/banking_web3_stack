@@ -1,0 +1,36 @@
+# Politique de base AVANGARD pour les Pods (règles de chaîne logicielle et de traçabilité).
+# Format ValidatingPolicy (CEL) : Kyverno 1.20 a retiré l'exécution des anciennes ClusterPolicy.
+# Testable sans cluster :
+#   kyverno apply fabric/kyverno/avangard-baseline.yaml --resource fabric/kyverno/tests/pod-conforme.yaml
+# Dans un cluster, elle s'applique via le contrôleur Kyverno (Helm), qui n'est pas installé sur ce poste.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: avangard-baseline
+  annotations:
+    policies.kyverno.io/title: Base AVANGARD
+    policies.kyverno.io/description: >-
+      Un propriétaire identifié sur chaque Pod, des images épinglées (jamais « latest »),
+      aucun conteneur privilégié.
+spec:
+  validationActions: [Deny]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - message: "le label app.kubernetes.io/owner est obligatoire"
+      expression: >-
+        has(object.metadata.labels) &&
+        'app.kubernetes.io/owner' in object.metadata.labels &&
+        object.metadata.labels['app.kubernetes.io/owner'] != ''
+    - message: "toute image doit porter un tag explicite"
+      expression: "object.spec.containers.all(c, c.image.matches('^.+:[^/:]+$'))"
+    - message: "le tag « latest » est interdit : épingler une version"
+      expression: "object.spec.containers.all(c, !c.image.endsWith(':latest'))"
+    - message: "les conteneurs privilégiés sont interdits"
+      expression: >-
+        object.spec.containers.all(c,
+        !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)

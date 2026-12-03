@@ -229,8 +229,302 @@ services:
     ports: ["127.0.0.1:${FINERACT_PORT:-8480}:8080"]
     restart: unless-stopped
 
+  # ═════════════════ Plan AVANGARD : composants complémentaires ═════════════════
+  # Ports hôte en 1xxxx : ils évitent ceux déjà pris sur cette machine (3000, 5672, 8080, 9100…).
+  # Configuration de laboratoire : mots de passe et jetons de développement, stockages éphémères
+  # là où c'est indiqué. Le démarrage de tous les profils à la fois dépasse la RAM d'un poste :
+  # `./stack.sh up` vérifie la mémoire disponible (voir le README).
+
+  # ───────── Socle : identité, secrets, politiques, événements, schémas ─────────
+  # OpenBao (fork libre de Vault) en mode développement : stockage EN MÉMOIRE, descellé
+  # automatiquement, jeton racine fixe. Les secrets disparaissent à l'arrêt du conteneur.
+  openbao:
+    profiles: ["fabric", "all"]
+    image: docker.io/openbao/openbao:${OPENBAO_VERSION:-2.7.3}
+    command: ["server", "-dev", "-dev-listen-address=0.0.0.0:8200"]
+    environment:
+      BAO_DEV_ROOT_TOKEN_ID: ${OPENBAO_DEV_TOKEN:-avangard-dev-token}
+      SKIP_SETCAP: "true" # pas de capacité IPC_LOCK en Podman rootless
+    mem_limit: 256m
+    ports: ["127.0.0.1:${OPENBAO_PORT:-18200}:8200"]
+    restart: unless-stopped
+
+  # Open Policy Agent : décisions d'autorisation (quatre yeux, cloisonnement des domaines).
+  # Les politiques sont dans fabric/opa/policies ; tests : `opa test fabric/opa`.
+  opa:
+    profiles: ["fabric", "all"]
+    image: docker.io/openpolicyagent/opa:${OPA_VERSION:-1.23.0}-static
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=info", "/policies"]
+    volumes: ["./fabric/opa/policies:/policies:ro"]
+    mem_limit: 256m
+    ports: ["127.0.0.1:${OPA_PORT:-18181}:8181"]
+    restart: unless-stopped
+
+  # NATS avec JetStream (flux persistants) : échanges légers entre services.
+  nats:
+    profiles: ["fabric", "all"]
+    image: docker.io/library/nats:${NATS_VERSION:-2.15.3}-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    volumes: ["nats_data:/data"]
+    mem_limit: 256m
+    ports:
+      - "127.0.0.1:${NATS_PORT:-14222}:4222"
+      - "127.0.0.1:${NATS_MONITOR_PORT:-18222}:8222"
+    restart: unless-stopped
+
+  # Keycloak en mode développement (base H2 interne, HTTP). Le royaume « avangard » est importé
+  # depuis fabric/keycloak/realm-avangard.json (rôles, client de service lc-engine, deux utilisateurs).
+  keycloak:
+    profiles: ["fabric", "all"]
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION:-26.8.2}
+    command: ["start-dev", "--import-realm", "--health-enabled=true"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin-dev}
+      JAVA_OPTS_KC_HEAP: "-Xms256m -Xmx768m"
+    volumes: ["./fabric/keycloak/realm-avangard.json:/opt/keycloak/data/import/realm-avangard.json:ro"]
+    mem_limit: 1280m
+    ports:
+      - "127.0.0.1:${KEYCLOAK_PORT:-18080}:8080"
+      - "127.0.0.1:${KEYCLOAK_MGMT_PORT:-19000}:9000"
+    restart: unless-stopped
+
+  # Apicurio Registry : gouvernance des schémas d'événements (Avro, JSON Schema, Protobuf, OpenAPI).
+  # Stockage en mémoire : les schémas sont perdus au redémarrage (laboratoire).
+  apicurio:
+    profiles: ["fabric", "all"]
+    image: quay.io/apicurio/apicurio-registry:${APICURIO_VERSION:-3.3.6}
+    environment:
+      JAVA_OPTS_APPEND: "-Xms128m -Xmx384m"
+    mem_limit: 768m
+    ports: ["127.0.0.1:${APICURIO_PORT:-18083}:8080"]
+    restart: unless-stopped
+
+  # ───────── Données : graphe, vecteurs, géospatial, analytique ─────────
+  # Neo4j Community (GPLv3 ; les fonctions Enterprise — clustering, sécurité fine — sont sous licence commerciale).
+  neo4j:
+    profiles: ["data", "all"]
+    image: docker.io/library/neo4j:${NEO4J_VERSION:-5.26.34}-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-neo4j-dev-pass}
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 128m
+    volumes: ["neo4j_data:/data"]
+    mem_limit: 1g
+    ports:
+      - "127.0.0.1:${NEO4J_HTTP_PORT:-17474}:7474"
+      - "127.0.0.1:${NEO4J_BOLT_PORT:-17687}:7687"
+    restart: unless-stopped
+
+  # Qdrant : recherche vectorielle (jamais un grand livre financier).
+  qdrant:
+    profiles: ["data", "all"]
+    image: docker.io/qdrant/qdrant:${QDRANT_VERSION:-v1.20.3}
+    volumes: ["qdrant_data:/qdrant/storage"]
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:${QDRANT_HTTP_PORT:-16333}:6333"
+      - "127.0.0.1:${QDRANT_GRPC_PORT:-16334}:6334"
+    restart: unless-stopped
+
+  # PostgreSQL + PostGIS : données géospatiales. Instance distincte de celle de Fineract.
+  postgis:
+    profiles: ["data", "all"]
+    image: docker.io/postgis/postgis:${POSTGIS_VERSION:-17-3.7-alpine}
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGIS_PASSWORD:-postgis-dev}
+      POSTGRES_DB: geo
+    volumes: ["postgis_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-U", "postgres", "-d", "geo"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 512m
+    ports: ["127.0.0.1:${POSTGIS_PORT:-15433}:5432"]
+    restart: unless-stopped
+
+  # ClickHouse : analytique à grande échelle (agrégations, historiques), pas de grand livre.
+  clickhouse:
+    profiles: ["data", "all"]
+    image: docker.io/clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-26.9}
+    environment:
+      CLICKHOUSE_DB: avangard
+      CLICKHOUSE_USER: avangard
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-clickhouse-dev}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes: ["clickhouse_data:/var/lib/clickhouse"]
+    mem_limit: 1536m
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-18123}:8123"
+      - "127.0.0.1:${CLICKHOUSE_NATIVE_PORT:-19001}:9000"
+    restart: unless-stopped
+
+  # ───────── Plateforme client : newsletters, CRM, analytique web ─────────
+  # Bases dédiées au domaine « client » : aucune ne partage de schéma avec le cœur bancaire.
+  customer-db:
+    profiles: ["customer", "all"]
+    image: docker.io/library/postgres:17-alpine
+    environment:
+      POSTGRES_USER: listmonk
+      POSTGRES_PASSWORD: ${LISTMONK_DB_PASSWORD:-listmonk-dev}
+      POSTGRES_DB: listmonk
+    volumes: ["customer_db_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-U", "listmonk", "-d", "listmonk"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 256m
+    restart: unless-stopped
+
+  mariadb:
+    profiles: ["customer", "all"]
+    image: docker.io/library/mariadb:${MARIADB_VERSION:-11.8.10}
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-mariadb-root-dev}
+      ESPOCRM_DB_PASSWORD: ${ESPOCRM_DB_PASSWORD:-espocrm-dev}
+      MATOMO_DB_PASSWORD: ${MATOMO_DB_PASSWORD:-matomo-dev}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ./customer/mariadb-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    mem_limit: 512m
+    restart: unless-stopped
+
+  # listmonk : newsletters et campagnes e-mail (AGPL-3.0).
+  listmonk:
+    profiles: ["customer", "all"]
+    image: docker.io/listmonk/listmonk:${LISTMONK_VERSION:-v6.2.0}
+    command: [sh, -c, "./listmonk --install --idempotent --yes --config '' && ./listmonk --config ''"]
+    depends_on:
+      customer-db:
+        condition: service_healthy
+    environment:
+      LISTMONK_app__address: 0.0.0.0:9000
+      LISTMONK_db__user: listmonk
+      LISTMONK_db__password: ${LISTMONK_DB_PASSWORD:-listmonk-dev}
+      LISTMONK_db__database: listmonk
+      LISTMONK_db__host: customer-db
+      LISTMONK_db__port: "5432"
+      LISTMONK_db__ssl_mode: disable
+      LISTMONK_ADMIN_USER: ${LISTMONK_ADMIN_USER:-admin}
+      LISTMONK_ADMIN_PASSWORD: ${LISTMONK_ADMIN_PASSWORD:-listmonk-admin-dev}
+    mem_limit: 256m
+    ports: ["127.0.0.1:${LISTMONK_PORT:-19009}:9000"]
+    restart: unless-stopped
+
+  # EspoCRM : référentiel commercial (AGPL-3.0 ; des conditions commerciales distinctes existent).
+  espocrm:
+    profiles: ["customer", "all"]
+    image: docker.io/espocrm/espocrm:${ESPOCRM_VERSION:-10.1.5}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      ESPOCRM_DATABASE_PLATFORM: Mysql
+      ESPOCRM_DATABASE_HOST: mariadb
+      ESPOCRM_DATABASE_NAME: espocrm
+      ESPOCRM_DATABASE_USER: espocrm
+      ESPOCRM_DATABASE_PASSWORD: ${ESPOCRM_DB_PASSWORD:-espocrm-dev}
+      ESPOCRM_ADMIN_USERNAME: ${ESPOCRM_ADMIN_USER:-admin}
+      ESPOCRM_ADMIN_PASSWORD: ${ESPOCRM_ADMIN_PASSWORD:-espocrm-admin-dev}
+      ESPOCRM_SITE_URL: http://127.0.0.1:${ESPOCRM_PORT:-18085}
+    # EspoCRM 10 : ne pas monter /var/www/html en entier (méthode « legacy », sans installation automatique).
+    volumes:
+      - espocrm_data:/var/www/html/data
+      - espocrm_custom:/var/www/html/custom
+      - espocrm_client_custom:/var/www/html/client/custom
+    mem_limit: 768m
+    ports: ["127.0.0.1:${ESPOCRM_PORT:-18085}:80"]
+    restart: unless-stopped
+
+  # Matomo : analytique web et comportementale (GPL-3.0). L'assistant d'installation s'ouvre au
+  # premier accès : les paramètres de base de données sont préremplis.
+  matomo:
+    profiles: ["customer", "all"]
+    image: docker.io/library/matomo:${MATOMO_VERSION:-6.0.0}-apache
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      MATOMO_DATABASE_HOST: mariadb
+      MATOMO_DATABASE_ADAPTER: mysql
+      MATOMO_DATABASE_TABLES_PREFIX: matomo_
+      MATOMO_DATABASE_USERNAME: matomo
+      MATOMO_DATABASE_PASSWORD: ${MATOMO_DB_PASSWORD:-matomo-dev}
+      MATOMO_DATABASE_DBNAME: matomo
+    volumes: ["matomo_data:/var/www/html"]
+    mem_limit: 512m
+    ports: ["127.0.0.1:${MATOMO_PORT:-18086}:80"]
+    restart: unless-stopped
+
+  # ───────── Communication interne : Matrix (Synapse + Element) ─────────
+  # Synapse (AGPL-3.0, base SQLite : laboratoire). La configuration est générée une fois
+  # par `./stack.sh up comms` (service synapse-init). Pas de fédération en laboratoire.
+  synapse-init:
+    profiles: ["tools"]
+    image: docker.io/matrixdotorg/synapse:${SYNAPSE_VERSION:-v1.166.0}
+    command: ["generate"]
+    environment:
+      SYNAPSE_SERVER_NAME: ${SYNAPSE_SERVER_NAME:-avangard.test}
+      SYNAPSE_REPORT_STATS: "no"
+    volumes: ["synapse_data:/data"]
+    restart: "no"
+
+  synapse:
+    profiles: ["comms", "all"]
+    image: docker.io/matrixdotorg/synapse:${SYNAPSE_VERSION:-v1.166.0}
+    volumes: ["synapse_data:/data"]
+    mem_limit: 768m
+    ports: ["127.0.0.1:${SYNAPSE_PORT:-18008}:8008"]
+    restart: unless-stopped
+
+  element:
+    profiles: ["comms", "all"]
+    image: docker.io/vectorim/element-web:${ELEMENT_VERSION:-v1.12.36}
+    environment:
+      ELEMENT_WEB_PORT: "8080" # l'image tourne en utilisateur nginx : le port 80 par défaut lui est interdit
+    volumes: ["./comms/element-config.json:/app/config.json:ro"]
+    mem_limit: 128m
+    ports: ["127.0.0.1:${ELEMENT_PORT:-18087}:8080"]
+    restart: unless-stopped
+
+  # ───────── GENESIS : stockage adressé par contenu ─────────
+  # Kubo (IPFS) en mode hors ligne : ajout et lecture locaux, aucun échange avec le réseau public
+  # (pas de consommation de bande passante, aucune exposition). Retirer --offline pour joindre le réseau.
+  kubo:
+    profiles: ["genesis", "all"]
+    image: docker.io/ipfs/kubo:${KUBO_VERSION:-v0.43.2}
+    command: ["daemon", "--migrate=true", "--offline"]
+    volumes: ["kubo_data:/data/ipfs"]
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:${KUBO_API_PORT:-15001}:5001"
+      - "127.0.0.1:${KUBO_GATEWAY_PORT:-18088}:8080"
+    restart: unless-stopped
+
 volumes:
   temporal_data:
   kafka_data:
   besu_data:
   fineract_db_data:
+  nats_data:
+  neo4j_data:
+  qdrant_data:
+  postgis_data:
+  clickhouse_data:
+  customer_db_data:
+  mariadb_data:
+  espocrm_data:
+  espocrm_custom:
+  espocrm_client_custom:
+  matomo_data:
+  synapse_data:
+  kubo_data:

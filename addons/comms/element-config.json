@@ -1,0 +1,15 @@
+{
+  "default_server_config": {
+    "m.homeserver": {
+      "base_url": "http://127.0.0.1:18008",
+      "server_name": "avangard.test"
+    }
+  },
+  "brand": "AVANGARD (laboratoire)",
+  "disable_custom_urls": true,
+  "disable_guests": true,
+  "disable_3pid_login": true,
+  "default_theme": "light",
+  "show_labs_settings": false,
+  "features": {}
+}

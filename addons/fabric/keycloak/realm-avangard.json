@@ -1,0 +1,72 @@
+{
+  "realm": "avangard",
+  "displayName": "AVANGARD (laboratoire)",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "bruteForceProtected": true,
+  "accessTokenLifespan": 300,
+  "roles": {
+    "realm": [
+      { "name": "maker", "description": "Initie une opération" },
+      { "name": "checker", "description": "Valide une opération initiée par un autre" },
+      { "name": "treasury", "description": "Valide les montants au-dessus du plafond" },
+      { "name": "auditor", "description": "Lecture seule des états et journaux" },
+      { "name": "lc-engine", "description": "Compte de service du moteur de lettres de crédit" }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "lc-engine",
+      "name": "Moteur de lettres de crédit",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "lc-engine-dev-secret",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "defaultClientScopes": ["roles", "profile", "email"]
+    },
+    {
+      "clientId": "avangard-console",
+      "name": "Console AVANGARD (laboratoire)",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": ["http://127.0.0.1:*", "http://localhost:*"],
+      "webOrigins": ["+"],
+      "attributes": { "pkce.code.challenge.method": "S256" }
+    }
+  ],
+  "users": [
+    {
+      "username": "service-account-lc-engine",
+      "enabled": true,
+      "serviceAccountClientId": "lc-engine",
+      "realmRoles": ["lc-engine"]
+    },
+    {
+      "username": "alice.maker",
+      "enabled": true,
+      "email": "alice.maker@avangard.test",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Maker",
+      "credentials": [{ "type": "password", "value": "alice-dev", "temporary": false }],
+      "realmRoles": ["maker"]
+    },
+    {
+      "username": "bob.checker",
+      "enabled": true,
+      "email": "bob.checker@avangard.test",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Checker",
+      "credentials": [{ "type": "password", "value": "bob-dev", "temporary": false }],
+      "realmRoles": ["checker"]
+    }
+  ]
+}

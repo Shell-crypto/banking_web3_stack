@@ -7,7 +7,15 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 PROJECT=banking-addons
 DEFAULT_PROFILES=(ledger workflow payments)
-ALL_PROFILES=(ledger workflow payments messaging dlt compliance corebanking)
+ALL_PROFILES=(ledger workflow payments messaging dlt compliance corebanking fabric data customer comms genesis)
+
+# Mémoire à prévoir par profil, en Mio (garde-fou avant `up` ; FORCE=1 pour passer outre).
+# Valeurs mesurées (docker stats, services au repos après leurs tests de fumée) avec ~20 % de marge ;
+# ledger, workflow, payments, messaging, dlt et compliance : estimations antérieures. Voir le README.
+declare -A PROFILE_MEM_MIB=(
+  [ledger]=300 [workflow]=250 [payments]=200 [messaging]=700 [dlt]=900 [compliance]=3500
+  [corebanking]=1300 [fabric]=1200 [data]=950 [customer]=650 [comms]=250 [genesis]=60
+)
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mattention:\033[0m %s\n' "$*" >&2; }
@@ -59,11 +67,16 @@ cmd_up() {
   detect_runtime
   resolve_profiles "$@"
   log "runtime : $RUNTIME — profils : ${PROFILES[*]}"
-  local avail; avail=$(mem_available_gib)
-  if printf '%s\n' "${PROFILES[@]}" | grep -qx compliance; then
-    if awk -v a="$avail" 'BEGIN { exit !(a < 4) }' && [ "${FORCE:-0}" != 1 ]; then
-      die "RAM disponible ${avail} Gio : Watchman (libpostal) charge ~3 Gio de modèles. Libérer de la mémoire ou relancer avec FORCE=1"
-    fi
+  local avail need=0 p
+  avail=$(mem_available_gib)
+  for p in "${PROFILES[@]}"; do need=$((need + ${PROFILE_MEM_MIB[$p]:-0})); done
+  log "mémoire : ~$((need / 1024)).$(( (need % 1024) * 10 / 1024 )) Gio à prévoir, ${avail} Gio disponibles"
+  if awk -v a="$avail" -v n="$need" 'BEGIN { exit !(a * 1024 < n) }' && [ "${FORCE:-0}" != 1 ]; then
+    die "RAM insuffisante pour ${PROFILES[*]} (voir ci-dessus). Démarrer moins de profils à la fois (./stack.sh down), libérer de la mémoire, ou relancer avec FORCE=1"
+  fi
+  if printf '%s\n' "${PROFILES[@]}" | grep -qx comms; then
+    log "Synapse : génération de la configuration (sans effet si elle existe déjà)"
+    compose --profile tools run --rm synapse-init >/dev/null
   fi
   if printf '%s\n' "${PROFILES[@]}" | grep -qx ledger && [ ! -f data/tigerbeetle/0_0.tigerbeetle ]; then
     log "TigerBeetle : création du fichier de données"
@@ -109,11 +122,32 @@ cmd_logs() {
   compose --profile all logs --tail=100 -f "$@"
 }
 
+# Télécharge les images image par image, en rejouant les échecs réseau : sur une liaison lente ou
+# instable, `compose pull` abandonne dès la première coupure. Les couches déjà reçues sont conservées.
 cmd_pull() {
   detect_runtime
   resolve_profiles "$@"
   profile_flags "${PROFILES[@]}" tools
-  compose "${PFLAGS[@]}" pull
+  local imgs=() img n=0 total attempt failed=()
+  mapfile -t imgs < <(compose "${PFLAGS[@]}" config --images | sort -u)
+  total=${#imgs[@]}
+  for img in "${imgs[@]}"; do
+    n=$((n + 1))
+    if docker image inspect "$img" >/dev/null 2>&1; then
+      log "[$n/$total] $img : déjà présente"
+      continue
+    fi
+    log "[$n/$total] $img"
+    attempt=0
+    until docker pull -q "$img" >/dev/null; do
+      attempt=$((attempt + 1))
+      if [ "$attempt" -ge "${PULL_RETRIES:-40}" ]; then failed+=("$img"); warn "abandon après $attempt essais : $img"; break; fi
+      warn "échec réseau (essai $attempt/${PULL_RETRIES:-40}) : nouvelle tentative dans 20 s"
+      sleep 20
+    done
+  done
+  [ "${#failed[@]}" -eq 0 ] || die "images non téléchargées : ${failed[*]}"
+  log "toutes les images des profils ${PROFILES[*]} sont présentes"
 }
 
 cmd_py() {
@@ -157,6 +191,21 @@ Services (127.0.0.1 uniquement) :
   Kafka         127.0.0.1:9092                                      (profil messaging)
   Besu RPC      http://127.0.0.1:${BESU_RPC_PORT:-8546}             (profil dlt, chainId 1337)
   Fineract      http://127.0.0.1:${FINERACT_PORT:-8480}/fineract-provider   (profil corebanking)
+  OpenBao       http://127.0.0.1:${OPENBAO_PORT:-18200}             (profil fabric, mode dev)
+  OPA           http://127.0.0.1:${OPA_PORT:-18181}/v1/data         (profil fabric)
+  NATS          nats://127.0.0.1:${NATS_PORT:-14222}                 monitoring :${NATS_MONITOR_PORT:-18222} (profil fabric)
+  Keycloak      http://127.0.0.1:${KEYCLOAK_PORT:-18080}            royaume « avangard » (profil fabric)
+  Apicurio      http://127.0.0.1:${APICURIO_PORT:-18083}            (profil fabric)
+  Neo4j         http://127.0.0.1:${NEO4J_HTTP_PORT:-17474}          bolt :${NEO4J_BOLT_PORT:-17687} (profil data)
+  Qdrant        http://127.0.0.1:${QDRANT_HTTP_PORT:-16333}         (profil data)
+  PostGIS       postgres://127.0.0.1:${POSTGIS_PORT:-15433}/geo     (profil data)
+  ClickHouse    http://127.0.0.1:${CLICKHOUSE_HTTP_PORT:-18123}     (profil data)
+  listmonk      http://127.0.0.1:${LISTMONK_PORT:-19009}            (profil customer)
+  EspoCRM       http://127.0.0.1:${ESPOCRM_PORT:-18085}             (profil customer)
+  Matomo        http://127.0.0.1:${MATOMO_PORT:-18086}              (profil customer)
+  Synapse       http://127.0.0.1:${SYNAPSE_PORT:-18008}             (profil comms)
+  Element       http://127.0.0.1:${ELEMENT_PORT:-18087}             (profil comms)
+  Kubo (IPFS)   http://127.0.0.1:${KUBO_API_PORT:-15001}/api/v0     passerelle :${KUBO_GATEWAY_PORT:-18088} (profil genesis)
 EOF
 }
 
@@ -168,7 +217,7 @@ Usage : ./stack.sh <commande> [options]
   down               arrête tout (conserve les données)
   status             état des conteneurs
   logs [service]     journaux
-  pull [profil…]     pré-télécharge les images
+  pull [profil…]     pré-télécharge les images (une par une, avec reprise sur coupure réseau)
   test               tests de fumée sur les services démarrés
   py                 crée .venv avec les bibliothèques Python des démos
   mt700              compile le générateur de messages SWIFT MT700 (Maven)
